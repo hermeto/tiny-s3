@@ -34,6 +34,21 @@ func TestAPIErrorValues(t *testing.T) {
 		{ErrMethodNotAllowed, 405, "MethodNotAllowed", "The specified method is not allowed against this resource."},
 		{ErrInvalidURI, 400, "InvalidURI", "Couldn't parse the specified URI."},
 		{ErrInternalError, 500, "InternalError", "We encountered an internal error. Please try again."},
+		{ErrInvalidBucketName, 400, "InvalidBucketName", "The specified bucket is not valid."},
+		{ErrNoSuchBucket, 404, "NoSuchBucket", "The specified bucket does not exist."},
+		{ErrBucketAlreadyOwnedByYou, 409, "BucketAlreadyOwnedByYou", "Your previous request to create the named bucket succeeded and you already own it."},
+		{ErrMalformedXML, 400, "MalformedXML", "The XML you provided was not well-formed or did not validate against our published schema."},
+		{ErrInvalidLocationConstraint, 400, "InvalidLocationConstraint", "The specified location constraint is not valid."},
+		{ErrMissingContentLength, 411, "MissingContentLength", "You must provide the Content-Length HTTP header."},
+		{ErrInvalidDigest, 400, "InvalidDigest", "The Content-MD5 you specified is not valid."},
+		{ErrMetadataTooLarge, 400, "MetadataTooLarge", "Your metadata headers exceed the maximum allowed metadata size."},
+		{ErrKeyTooLong, 400, "KeyTooLongError", "Your key is too long."},
+		{ErrEntityTooLarge, 400, "EntityTooLarge", "Your proposed upload exceeds the maximum allowed size."},
+		{ErrIncompleteBody, 400, "IncompleteBody", "You did not provide the number of bytes specified by the Content-Length HTTP header."},
+		{ErrBadDigest, 400, "BadDigest", "The Content-MD5 you specified did not match what we received."},
+		{ErrInvalidArgument, 400, "InvalidArgument", "Invalid Argument"},
+		{ErrInvalidRequest, 400, "InvalidRequest", "Invalid Request"},
+		{ErrBadChecksum, 400, "BadDigest", "The checksum you specified did not match the calculated checksum."},
 	}
 	for _, tt := range tests {
 		if tt.got.Status != tt.status || tt.got.Code != tt.code || tt.got.Message != tt.message {

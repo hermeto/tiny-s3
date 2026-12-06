@@ -17,10 +17,9 @@ import (
 const copyBufferSize = 32 << 10
 
 // Put streams exactly size bytes from body into the store under bucket/key and
-// returns the committed metadata. contentMD5 is the raw 16-byte digest the
-// client sent, or nil. Put returns only after the body and the metadata record
-// are durable.
-func (s *Store) Put(ctx context.Context, bucket, key string, body io.Reader, size int64, contentMD5 []byte) (Info, error) {
+// returns the committed metadata. Put returns only after the body and the
+// metadata record are durable.
+func (s *Store) Put(ctx context.Context, bucket, key string, body io.Reader, size int64, opts PutOptions) (Info, error) {
 	if err := validateKey(key); err != nil {
 		return Info{}, err
 	}
@@ -28,13 +27,17 @@ func (s *Store) Put(ctx context.Context, bucket, key string, body io.Reader, siz
 		return Info{}, err
 	}
 	version := rand.Text()
-	sum, err := s.writeData(ctx, body, size, contentMD5, s.dataPath(version))
+	sum, err := s.writeData(ctx, body, size, opts.ContentMD5, opts.Verify, s.dataPath(version))
 	if err != nil {
 		return Info{}, err
 	}
 	rec := record{
 		V: recordVersion, Bucket: bucket, Key: key, Size: size,
 		MD5: hex.EncodeToString(sum), LastModified: s.now().UTC(), Data: version,
+		ContentType: opts.ContentType, Metadata: opts.Metadata,
+	}
+	if rec.ContentType == "" {
+		rec.ContentType = DefaultContentType
 	}
 	tmp, err := s.writeRecord(rec)
 	if err != nil {
@@ -50,7 +53,7 @@ func (s *Store) Put(ctx context.Context, bucket, key string, body io.Reader, siz
 // writeData streams the body into a temp file, checks its length and digest,
 // syncs it, renames it to dst and syncs data/. It returns the body's MD5. On
 // any error, every file it created is removed.
-func (s *Store) writeData(ctx context.Context, body io.Reader, size int64, contentMD5 []byte, dst string) (sum []byte, err error) {
+func (s *Store) writeData(ctx context.Context, body io.Reader, size int64, contentMD5 []byte, verify func() error, dst string) (sum []byte, err error) {
 	f, err := s.fsys.CreateTemp(filepath.Join(s.root, tmpDir), "put-*")
 	if err != nil {
 		return nil, fmt.Errorf("storage: create temp: %w", err)
@@ -74,6 +77,11 @@ func (s *Store) writeData(ctx context.Context, body io.Reader, size int64, conte
 	sum = h.Sum(nil)
 	if contentMD5 != nil && !bytes.Equal(sum, contentMD5) {
 		return nil, ErrBadDigest
+	}
+	if verify != nil {
+		if err := verify(); err != nil {
+			return nil, fmt.Errorf("storage: verify body: %w", err)
+		}
 	}
 	if err := f.Sync(); err != nil {
 		return nil, fmt.Errorf("storage: sync %s: %w", f.Name(), err)
@@ -99,6 +107,10 @@ func (s *Store) writeData(ctx context.Context, body io.Reader, size int64, conte
 func copyBody(w io.Writer, r io.Reader, size int64) error {
 	buf := make([]byte, copyBufferSize)
 	n, err := io.CopyBuffer(w, io.LimitReader(r, size), buf)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		// net/http's answer to a body that ends before its Content-Length.
+		return ErrIncompleteBody
+	}
 	if err != nil {
 		return fmt.Errorf("storage: copy body: %w", err)
 	}
@@ -130,12 +142,19 @@ func (r *ctxReader) Read(p []byte) (int, error) {
 
 // writeRecord writes rec to a synced temp file and returns its path. On any
 // error the temp file is removed.
-func (s *Store) writeRecord(rec record) (path string, err error) {
+func (s *Store) writeRecord(rec record) (string, error) {
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return "", fmt.Errorf("storage: encode record: %w", err)
 	}
-	f, err := s.fsys.CreateTemp(filepath.Join(s.root, tmpDir), "meta-*")
+	return s.writeTemp("meta-*", b)
+}
+
+// writeTemp writes b to a new synced and closed file in tmp/, named after
+// pattern as in CreateTemp, and returns its path. On any error the file is
+// removed.
+func (s *Store) writeTemp(pattern string, b []byte) (path string, err error) {
+	f, err := s.fsys.CreateTemp(filepath.Join(s.root, tmpDir), pattern)
 	if err != nil {
 		return "", fmt.Errorf("storage: create temp record: %w", err)
 	}

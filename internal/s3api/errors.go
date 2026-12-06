@@ -28,6 +28,46 @@ var (
 		"We encountered an internal error. Please try again."}
 )
 
+// Errors produced by the bucket operations and the bucket gate.
+var (
+	ErrInvalidBucketName = APIError{http.StatusBadRequest, "InvalidBucketName",
+		"The specified bucket is not valid."}
+	ErrNoSuchBucket = APIError{http.StatusNotFound, "NoSuchBucket",
+		"The specified bucket does not exist."}
+	ErrBucketAlreadyOwnedByYou = APIError{http.StatusConflict, "BucketAlreadyOwnedByYou",
+		"Your previous request to create the named bucket succeeded and you already own it."}
+	ErrMalformedXML = APIError{http.StatusBadRequest, "MalformedXML",
+		"The XML you provided was not well-formed or did not validate against our published schema."}
+	ErrInvalidLocationConstraint = APIError{http.StatusBadRequest, "InvalidLocationConstraint",
+		"The specified location constraint is not valid."}
+)
+
+// Errors produced by the object operations.
+var (
+	ErrMissingContentLength = APIError{http.StatusLengthRequired, "MissingContentLength",
+		"You must provide the Content-Length HTTP header."}
+	ErrInvalidDigest = APIError{http.StatusBadRequest, "InvalidDigest",
+		"The Content-MD5 you specified is not valid."}
+	ErrMetadataTooLarge = APIError{http.StatusBadRequest, "MetadataTooLarge",
+		"Your metadata headers exceed the maximum allowed metadata size."}
+	ErrKeyTooLong = APIError{http.StatusBadRequest, "KeyTooLongError",
+		"Your key is too long."}
+	ErrEntityTooLarge = APIError{http.StatusBadRequest, "EntityTooLarge",
+		"Your proposed upload exceeds the maximum allowed size."}
+	ErrIncompleteBody = APIError{http.StatusBadRequest, "IncompleteBody",
+		"You did not provide the number of bytes specified by the Content-Length HTTP header."}
+	ErrBadDigest = APIError{http.StatusBadRequest, "BadDigest",
+		"The Content-MD5 you specified did not match what we received."}
+	ErrInvalidArgument = APIError{http.StatusBadRequest, "InvalidArgument",
+		"Invalid Argument"}
+	ErrInvalidRequest = APIError{http.StatusBadRequest, "InvalidRequest",
+		"Invalid Request"}
+	// ErrBadChecksum is BadDigest for an x-amz-checksum-* value, with a
+	// message that does not blame Content-MD5.
+	ErrBadChecksum = APIError{http.StatusBadRequest, "BadDigest",
+		"The checksum you specified did not match the calculated checksum."}
+)
+
 // errorBody is the S3 XML error document. Field order is element order.
 type errorBody struct {
 	XMLName   xml.Name `xml:"Error"`
