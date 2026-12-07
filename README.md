@@ -1,41 +1,65 @@
 # tiny-s3
 
-tiny-s3 is a minimal S3-compatible object store written in Go, with its own storage engine and only the
-standard library in production code. So far it is the server, the S3 protocol layer, the storage engine and
-bucket support: it starts, checks its data directory, routes path-style S3 requests to their operation, creates,
-checks and lists buckets durably, stores objects durably with PutObject and reads them back with GetObject and
-HeadObject (whole or as a byte range), deletes them with DeleteObject, lists them with ListObjectsV2 from an
-in-memory ordered index, answers in the S3 XML error format, and shuts down cleanly.
+[![CI](https://github.com/hermeto/tiny-s3/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hermeto/tiny-s3/actions/workflows/ci.yml?query=branch%3Amain)
 
-Everything runs in Docker. You need Docker (with Compose v2) and `make`; Go is not required on the host.
+A minimal S3-compatible object store in Go, with its own storage engine, built to show what it takes for an object
+store to never acknowledge data it can lose. It works with the real aws CLI v2 and its default settings.
 
-## Quick start
+## What tiny-s3 is
+
+### What was built
+
+- **S3 operations**, path-style, checked end to end with `aws s3api`:
+  - buckets: CreateBucket, HeadBucket, ListBuckets;
+  - objects: PutObject (Content-MD5, content type, user metadata, aws-chunked bodies with signed or unsigned
+    chunks, client checksums CRC32, CRC32C, CRC64NVME, SHA1 and SHA256), GetObject (conditional requests, one
+    byte range), HeadObject, DeleteObject;
+  - listing: ListObjectsV2 with prefix, delimiter, `max-keys`, continuation tokens, `start-after` and
+    `encoding-type=url`.
+- **A storage engine that acknowledges a write only once it is durable**: body and metadata are written to temp
+  files, fsynced, renamed into place and their directories fsynced; the rename of the metadata record is the
+  commit point. Every failure branch is tested through a fault-injecting filesystem layer.
+- **Crash recovery**: at startup the server clears interrupted writes, removes bodies no record references,
+  rebuilds its in-memory index from the records, and logs what it did. A test kills it with SIGKILL during
+  uploads and checks that exactly the acknowledged objects survive, byte for byte.
+- **Flat memory**: bodies stream through fixed 32 KiB buffers in both directions; a 2 GiB upload and download keep
+  the server's peak RSS below 64 MiB.
+- **Production basics**: a distroless, non-root image; graceful shutdown with a bounded drain; JSON logs; S3 XML
+  errors with request IDs; CI with race detection, a 100% statement-coverage gate, and an image published to
+  GHCR from `main`.
+- Standard library only in production code; third-party code only as tools in tests (the aws CLI).
+
+### What was left out, and why
+
+| Left out | Why |
+|----------|-----|
+| Authentication and SigV4 verification | tiny-s3 targets local development and tests; any credentials are accepted. Verifying signatures adds key management and canonicalization code without changing what the project demonstrates. |
+| Multipart upload | Large single PUTs (up to 5 GiB) cover the demo; the design is in [What I would do next](#what-i-would-do-next). |
+| Versioning, object lock, ACLs, bucket policies, tagging | Each needs its own metadata model; none is needed to show durable storage. |
+| DeleteBucket, CopyObject, ListObjects v1, regions other than us-east-1 | Out of the feature list; they answer `501 NotImplemented` (or `InvalidLocationConstraint` for regions) rather than misbehaving. |
+| Multi-node operation and replication | One process owns one data directory. Distribution is a different project. |
+| TLS | Terminate it in front (a reverse proxy or load balancer); the e2e tests do exactly that for the aws CLI's HTTPS-only upload framing. |
+| Virtual-hosted-style addressing | The aws CLI uses path style for `localhost` and IP endpoints. |
+| Prometheus metrics | Accepted technical debt, by the project's constitution; see the next steps. |
+| Checksums at rest | Bodies are complete by construction; bit rot is not detected yet (next steps). |
+
+## Run it (Docker only)
+
+You need Docker with Compose v2. The server never runs outside Docker; the build, tests and CI run in pinned
+containers too, so Go is not needed on the host.
 
 ```sh
-docker compose up -d --build              # server on localhost:9000, data in the tiny-s3_data volume
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 AWS_DEFAULT_OUTPUT=json
-aws --endpoint-url http://localhost:9000 s3api create-bucket --bucket demo   # {"Location": "/demo"}
-aws --endpoint-url http://localhost:9000 s3api head-bucket --bucket demo     # 200, BucketRegion us-east-1
-aws --endpoint-url http://localhost:9000 s3api list-buckets                  # demo with its CreationDate
-printf 'hello world' > hello.txt
-aws --endpoint-url http://localhost:9000 s3api put-object --bucket demo --key a/b.txt --body hello.txt \
-  --content-type text/plain --metadata owner=alice   # "ETag": "\"5eb63bbbe01eeed093cb22bb8f5acdc3\""
-aws --endpoint-url http://localhost:9000 s3api get-object --bucket demo --key a/b.txt out.txt   # out.txt = hello.txt
-aws --endpoint-url http://localhost:9000 s3api head-object --bucket demo --key a/b.txt          # same headers, no body
-aws --endpoint-url http://localhost:9000 s3api get-object --bucket demo --key a/b.txt --range bytes=0-4 part.txt   # "hello"
-aws --endpoint-url http://localhost:9000 s3api list-objects-v2 --bucket demo --prefix a/ --delimiter /   # a/b.txt
-aws --endpoint-url http://localhost:9000 s3 ls s3://demo/a/                                     # the same, as a folder
-aws --endpoint-url http://localhost:9000 s3api delete-object --bucket demo --key a/b.txt       # 204, also when repeated
-curl -si http://localhost:9000/missing/key # 404 NoSuchBucket with an S3 XML error body
-curl -si -X PATCH http://localhost:9000/b  # 405 MethodNotAllowed
-docker compose stop                       # graceful stop, exit code 0
-docker compose down -v                    # remove the container and the data volume
+git clone https://github.com/hermeto/tiny-s3.git
+cd tiny-s3
+docker compose up -d --build     # server on localhost:9000, data in the tiny-s3_data volume
+docker compose logs s3d          # a "recovery" line, then "listening"
 ```
 
-Any credentials work: requests are not authenticated. Use path-style addressing (the aws CLI does for
-`localhost`) and region `us-east-1`.
+`docker compose stop` stops it gracefully (exit code 0); `docker compose down -v` also removes the container and
+the data volume. The Compose file runs the image built from this repository's `Dockerfile`; on `main`, CI also
+publishes it as `ghcr.io/hermeto/tiny-s3`.
 
-## Running s3d
+### s3d reference
 
 ```text
 s3d [-listen ADDR] [-data-dir PATH]
@@ -55,121 +79,188 @@ s3d [-listen ADDR] [-data-dir PATH]
 
 On the first SIGTERM or SIGINT, s3d stops accepting connections, closes idle ones, and waits up to 9 seconds
 for in-flight requests before closing the rest. It always exits within 10 seconds. Later signals are ignored
-while it drains. Logs are JSON lines on stdout (`listening`, `shutdown_started`, `shutdown_complete`,
-`shutdown_forced`, `handler_panic`); startup errors are one plain line on stderr (`s3d: <reason>`).
+while it drains. Logs are JSON lines on stdout (`recovery`, `listening`, `shutdown_started`, `shutdown_complete`,
+`shutdown_forced`, `handler_panic`, `storage_error`); startup errors are one plain line on stderr (`s3d: <reason>`).
+Every start logs `recovery` before `listening`, with the temp files and unreferenced bodies it removed and the
+objects, skipped records and buckets it loaded:
 
-## Development
-
-Every target runs in a digest-pinned `golang:1.27.3` container. Module and build caches live in the
-`tiny-s3-gomod` and `tiny-s3-gobuild` volumes, so repeat runs download nothing.
-
-| Target | What it runs |
-|--------|--------------|
-| `make test` | `go test ./...` |
-| `make race` | `go test -race ./...` |
-| `make vet` | `go vet -tags e2e ./...` |
-| `make cover` | `scripts/cover-gate.sh`: fails unless every package under `internal/` has tests and 100% statement coverage |
-| `make e2e` | Builds the `tiny-s3-e2e` image (`e2e/Dockerfile`: AWS CLI v2 plus the pinned Go toolchain), then builds the real `s3d` binary and drives it with real signals and the real `aws s3api` CLI (`e2e/`, build tag `e2e`, about 15 s) |
-| `make clean-cache` | Removes the cache volumes |
-
-A pull request is mergeable when the CI checks below pass (see `.specify/memory/constitution.md`). Run the
-same targets locally before pushing, and `make e2e` too.
-
-To use other cache locations, set `GOMOD_CACHE` and `GOBUILD_CACHE`: a bare name is a Docker volume, an absolute
-path is a bind mount (`make test GOBUILD_CACHE="$PWD/.tmp/gobuild"`). CI uses this to save the caches between
-runs.
-
-Layout: `cmd/s3d` only handles signals and the exit code; `internal/app` wires everything; `internal/config`
-parses flags; `internal/fsx` is the filesystem layer with fault injection; `internal/s3api` routes S3
-requests, assigns request IDs, renders S3 errors and serves the bucket operations; `internal/server` runs the
-HTTP server and its shutdown; `internal/storage` is the storage engine (objects and buckets), opened by
-`internal/app` before the port.
-
-## CI
-
-GitHub Actions (`.github/workflows/ci.yml`) runs on every push to any branch and on every pull request to `main`.
-Each check is named after the command that reproduces it locally:
-
-| Check | Reproduce with |
-|-------|----------------|
-| `make vet` | `make vet` |
-| `make test` | `make test` |
-| `make race` | `make race` |
-| `make cover` | `make cover` |
-| `docker build` | `docker build .` |
-
-The checks run in parallel and independently, so one failure does not hide another. A new push to a branch
-cancels that branch's run still in progress. Go module and build caches, and the image layer cache, are saved
-from `main` and restored by every run.
-
-On a push to `main`, once all five checks pass, a `publish` job pushes the image to
-`ghcr.io/hermeto/tiny-s3`, tagged with the full commit SHA and `latest` (linux/amd64):
-
-```sh
-docker pull ghcr.io/hermeto/tiny-s3:latest
+```json
+{"level":"INFO","msg":"recovery","tmp_removed":0,"orphans_removed":0,"objects_indexed":1,"records_skipped":0,"buckets":1}
 ```
 
-CI runs on linux/amd64; on Apple Silicon, local runs use the arm64 variant of the same pinned image. A failure
-that depends on the architecture (timing- or race-sensitive tests) may show up only in CI. The CI result is
-authoritative: treat it as a bug, not a flake. Reproducing it under amd64 emulation is best-effort, and `-race`
-may not work under emulation.
+## Use it with the aws CLI
 
-## Protecting main
-
-The checks only block merges once `main` has a ruleset that requires them. This needs repository admin and is
-done once.
-
-1. Settings → Rules → Rulesets → New ruleset → New branch ruleset.
-2. Name it `main`, set Enforcement status to Active, and add the target "Include default branch".
-3. Enable Restrict deletions and Block force pushes.
-4. Enable Require a pull request before merging (0 required approvals works for a single maintainer).
-5. Enable Require status checks to pass, tick Require branches to be up to date before merging, and add
-   `make vet`, `make test`, `make race`, `make cover` and `docker build` with GitHub Actions as the source.
-   A check appears in the picker once it has run at least once in the last week.
-6. Save.
-
-The same ruleset from the command line (`15368` is the GitHub Actions app ID):
+With the server from the previous section running, paste these commands from the repository directory (any POSIX
+shell; tested with zsh and bash). Any credentials work, because requests are not authenticated; the region must be
+`us-east-1`. Files are created in a temporary directory that the last lines remove.
 
 ```sh
-gh api --method POST repos/hermeto/tiny-s3/rulesets --input - <<'EOF'
-{
-  "name": "main",
-  "target": "branch",
-  "enforcement": "active",
-  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
-  "rules": [
-    { "type": "deletion" },
-    { "type": "non_fast_forward" },
-    { "type": "pull_request", "parameters": {
-        "required_approving_review_count": 0,
-        "dismiss_stale_reviews_on_push": false,
-        "require_code_owner_review": false,
-        "require_last_push_approval": false,
-        "required_review_thread_resolution": false } },
-    { "type": "required_status_checks", "parameters": {
-        "strict_required_status_checks_policy": true,
-        "required_status_checks": [
-          { "context": "make vet", "integration_id": 15368 },
-          { "context": "make test", "integration_id": 15368 },
-          { "context": "make race", "integration_id": 15368 },
-          { "context": "make cover", "integration_id": 15368 },
-          { "context": "docker build", "integration_id": 15368 } ] } }
-  ]
-}
-EOF
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 AWS_DEFAULT_OUTPUT=json AWS_PAGER=""
+s3() { aws --endpoint-url http://localhost:9000 s3api "$@"; }
+repo=$PWD; work=$(mktemp -d); cd "$work"
+printf 'hello world' > hello.txt
+
+s3 create-bucket --bucket demo                                                     # 1
+s3 head-bucket --bucket demo                                                       # 2
+s3 put-object --bucket demo --key docs/hello.txt --body hello.txt \
+  --content-type text/plain --metadata owner=alice                                 # 3
+s3 head-object --bucket demo --key docs/hello.txt \
+  --query '[ContentLength, ContentType, ETag, Metadata.owner]'                     # 4
+s3 get-object --bucket demo --key docs/hello.txt copy.txt >/dev/null && cmp hello.txt copy.txt && echo identical   # 5
+s3 get-object --bucket demo --key docs/hello.txt --range bytes=0-4 part.txt >/dev/null && cat part.txt && echo     # 6
+s3 put-object --bucket demo --key docs/notes/todo.txt --body hello.txt >/dev/null
+s3 list-objects-v2 --bucket demo --prefix docs/ --delimiter / \
+  --query '{files: Contents[].Key, folders: CommonPrefixes[].Prefix}'              # 7
+aws --endpoint-url http://localhost:9000 s3 ls s3://demo/docs/                     # 8
+s3 delete-object --bucket demo --key docs/hello.txt                                # 9
+s3 head-object --bucket demo --key docs/hello.txt                                  # 10
+s3 list-buckets --query 'Buckets[].Name'                                           # 11
+
+cd "$repo"; rm -rf "$work"
+docker compose down -v                                                             # 12
 ```
 
-Renaming a job in `ci.yml` renames its check: update the ruleset in the same pull request, or every pull request
-waits forever for a check that no longer exists.
+What you should see (the CLI prints JSON over several lines; the content is):
 
-The GHCR package is private when first published. To let anyone pull it: on the repository page, open
-Packages → `tiny-s3` → Package settings → Danger Zone → Change visibility → Public.
+1. `{"Location": "/demo"}`
+2. `{"BucketRegion": "us-east-1"}`
+3. `{"ETag": "\"5eb63bbbe01eeed093cb22bb8f5acdc3\""}`: the MD5 of `hello world`, returned once the object is durable.
+4. `[11, "text/plain", "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"", "alice"]`
+5. `identical`
+6. `hello`: the first five bytes.
+7. `{"files": ["docs/hello.txt"], "folders": ["docs/notes/"]}`
+8. `PRE notes/` and a line for `hello.txt` (11 bytes).
+9. No output: the delete succeeded (it succeeds again if repeated).
+10. `An error occurred (404) when calling the HeadObject operation: Not Found`
+11. `["demo"]`
+12. The container and the `tiny-s3_data` volume are removed.
+
+To see every operation exercised automatically, including a SIGKILL during uploads, run `make e2e` (Docker, make
+and Bash; about 4 minutes; it uses its own containers and volume and removes them). For a live walkthrough,
+`bash scripts/demo.sh` narrates ten steps and pauses before each (`DEMO_PAUSE=0` runs it straight through).
 
 ## Design
 
-Trade-offs made so far, newest feature last.
+### Components
 
-### 001 server skeleton
+```mermaid
+flowchart TB
+    cli["aws CLI or SDK"] -->|HTTP, path-style| server
+    subgraph s3d["s3d process"]
+        main["cmd/s3d: signals and exit code"] --> app["internal/app: wiring, startup recovery log"]
+        app --> config["internal/config: flags"]
+        app --> server["internal/server: net/http, graceful drain"]
+        server --> s3api["internal/s3api: routing, request IDs, bucket gate, operations, S3 XML errors"]
+        s3api --> chunked["internal/awschunked: aws-chunked decoder"]
+        s3api --> storage["internal/storage: buckets, objects, key locks, ordered index, recovery"]
+        storage --> fsx["internal/fsx: filesystem seam, real or fault-injecting"]
+    end
+    fsx --> disk[("data volume: tmp, data, meta, buckets")]
+```
+
+`cmd/s3d` only turns signals into a context and returns the exit code; everything else is in `internal/`, where the
+coverage gate applies. Every file operation of the engine goes through `internal/fsx`, so tests can fail any one of
+them (`fsx.Faulty`) instead of mocking call sites.
+
+### Write path and commit point
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as s3api PutObject
+    participant S as storage
+    participant D as disk via fsx
+    C->>A: PUT /bucket/key, headers only so far
+    A->>A: bucket gate, framing, length, Content-MD5, checksum and metadata checks
+    A->>S: Put(stream, size, options)
+    S->>D: create tmp/put-*
+    loop body, 32 KiB at a time
+        C->>A: bytes, aws-chunked framing removed if present
+        A->>S: bytes, with MD5 and client checksum computed
+        S->>D: write
+    end
+    S->>S: verify length, Content-MD5 and checksum
+    S->>D: fsync, close, rename to data/VERSION, fsync data/
+    S->>D: write record to tmp/meta-*, fsync, close
+    Note over S: lock the key (one of 64 stripes)
+    S->>D: rename record over meta/HASH.json
+    Note over S,D: COMMIT POINT, the index is updated here
+    S->>D: fsync meta/, or roll the record back if that fails
+    S->>D: remove the previous version's body, best effort
+    Note over S: unlock the key
+    S-->>A: size and MD5
+    A-->>C: 200 with ETag
+```
+
+An object exists if and only if its metadata record exists in `meta/`. Before the rename of the record (step 11) a
+crash leaves only temp files or an unreferenced body, which startup removes; after it the object is complete,
+because its body was renamed into `data/` and fsynced first. The answer is sent only after `meta/` is fsynced
+(step 12), so an acknowledged write survives a crash. If that fsync fails, the engine puts the previous record
+back (or removes the new one) before answering with an error, so a failed write never leaves the new version
+visible. Every request header is checked before the first body byte is read, so an `Expect: 100-continue`
+client never uploads a body that will be rejected.
+
+### On-disk layout
+
+```text
+/data/                     the -data-dir, a named Docker volume
+├── tmp/                   files of in-flight writes; emptied at every start
+├── data/<version>         one immutable body per committed write; <version> is random
+├── meta/<hash>.json       one record per object: the commit point
+│                          <hash> = hex SHA-256 of len(bucket) ":" bucket key
+└── buckets/<name>.json    one record per bucket
+```
+
+A record holds the bucket, key, size, MD5, last-modified time, content type, user metadata and the name of its
+body file. Hashed record names mean no key, however strange (`..`, `/`, Unicode), can address a path outside the
+store. Bodies are never overwritten: an overwrite writes a new body, commits a record that points at it, then
+removes the old body.
+
+### Index
+
+Listing is served from an in-memory index: per bucket, a sorted slice of keys with their size, MD5 and
+last-modified time. It is rebuilt from `meta/` at startup and changed, under the key lock, at the exact moment a
+record file is renamed in, rolled back or removed, so a listing always agrees with `HeadObject`. Page starts and
+the jump past a common prefix are binary searches, and a listing reads no file. Continuation tokens encode a
+position (the last key, or the last common prefix), not server state: every key that exists for the whole listing
+is returned exactly once under concurrent writes, and tokens stay valid across restarts. Inserting a new key
+shifts the slice, which is cheap up to about a million keys per bucket; a B-tree is a next step.
+
+### Concurrency
+
+- **Writers to one key**: commits, deletes and the record lookup of a read hold the key's lock (64 striped
+  mutexes, so memory does not grow with the number of keys). Uploads stream outside the lock; only the commit is
+  serialized, so concurrent PUTs to one key end with exactly one complete winner and no leftover body.
+- **Readers**: a GET opens the body file under the key lock, then streams it without the lock. Bodies are
+  immutable and POSIX keeps an unlinked open file readable, so a download that started finishes with the version
+  it opened, whatever overwrites and deletes happen meanwhile.
+- **Index and buckets**: each has a read-write mutex; listings take the read side.
+- **One process per data directory**: the locks are in-process. A second s3d on the same volume is unsupported
+  (see the failure modes).
+
+### Recovery
+
+Startup is a recovery pass, done before the port opens: create the layout; remove everything in `tmp/`; load the
+bucket records (a bad one stops startup with its path); list `data/`; read every record, indexing those that
+decode, sit under the right name and have their body, and counting the rest as skipped; remove every body no
+indexed record names. The removals are idempotent, so they need no fsync: a crash that undoes one only repeats it
+next time. s3d then logs one `recovery` line with the counts and starts listening.
+
+### Request handling
+
+A hand-written router maps method, path and subresources to an operation without cleaning paths (so `a//b` and
+`dir/../x` stay distinct keys) and answers unimplemented S3 operations with `501 NotImplemented`. Every response
+carries a request ID. A bucket gate answers `NoSuchBucket` or `InvalidBucketName` for every operation on a bucket
+except CreateBucket. Errors are S3 XML documents; a failure after a response has started aborts the connection,
+so a client never sees a short success.
+
+### Trade-offs, feature by feature
+
+Each feature records the trade-offs it made, as the constitution requires. Expand a feature to read them.
+
+<details>
+<summary><strong>001 server skeleton</strong></summary>
 
 - **Distroless `nonroot` runtime, digest-pinned images.** The binary is static, so the runtime image has no
   shell or package manager and runs as UID 65532. Both images are pinned by tag and digest for reproducible
@@ -204,7 +295,10 @@ Trade-offs made so far, newest feature last.
   still incomplete is never treated as in flight: `net/http` closes such a connection as idle once it is 5
   seconds old, and drops a header completed after shutdown began.
 
-### 002 CI pipeline
+</details>
+
+<details>
+<summary><strong>002 CI pipeline</strong></summary>
 
 - **Gates call `make`, not `actions/setup-go`.** CI runs the same Makefile targets in the same digest-pinned
   container as developers, so there is one toolchain definition and CI cannot drift from local. The cost is
@@ -236,7 +330,10 @@ Trade-offs made so far, newest feature last.
 - **Anonymous Docker Hub pulls.** No Docker Hub secret is stored. If pull limits start failing runs, add a
   read-only Docker Hub token as a secret and a login step in the gate and image jobs.
 
-### 003 S3 routing and errors
+</details>
+
+<details>
+<summary><strong>003 S3 routing and errors</strong></summary>
 
 - **Own router, not `http.ServeMux`.** `ServeMux` cleans paths and redirects, which would turn keys such as
   `a//b`, `./a` or `dir/../x` into other keys, and its patterns cannot match query parameters or headers. The
@@ -264,7 +361,10 @@ Trade-offs made so far, newest feature last.
   `http.ResponseController` still works for streaming handlers; it does not forward `io.ReaderFrom`, which
   GetObject can add if sendfile matters.
 
-### 004 filesystem failure injection
+</details>
+
+<details>
+<summary><strong>004 filesystem failure injection</strong></summary>
 
 - **One explicit `internal/fsx` seam.** The real `fsx.OS` adapter delegates directly to the operating system,
   while tests wrap it with `fsx.Faulty`. This keeps production behavior unchanged and prevents call-site mocks
@@ -282,7 +382,10 @@ Trade-offs made so far, newest feature last.
   seam, including the write/sync/rename/directory-sync sequence, so the future storage path can consume it
   without another abstraction or mock layer.
 
-### 005 durable object storage
+</details>
+
+<details>
+<summary><strong>005 durable object storage</strong></summary>
 
 - **The metadata record is the commit point.** Put streams the body into `tmp/`, syncs it, renames it to an
   immutable `data/<version>` file and syncs `data/`; only then does it write the record to `tmp/`, sync it,
@@ -310,7 +413,10 @@ Trade-offs made so far, newest feature last.
   errors (IncompleteBody, BadDigest, EntityTooLarge, KeyTooLongError, NoSuchKey) to S3 responses and adds the
   `aws s3api` e2e tests.
 
-### 006 minimal bucket support
+</details>
+
+<details>
+<summary><strong>006 minimal bucket support</strong></summary>
 
 - **Buckets are durable records plus an in-memory map.** Each bucket is `buckets/<name>.json` (`v`, `name`,
   `created`) in the store root, written like an object record: temp file in `tmp/`, sync, rename, sync
@@ -350,9 +456,12 @@ Trade-offs made so far, newest feature last.
   added without changing the store.
 - **Real aws CLI in `make e2e`.** The e2e image is the official `amazon/aws-cli` image pinned by digest, with the
   Go tree copied from the same pinned golang image as every other target, so there is still one toolchain
-  definition. CI does not run `make e2e` yet: adding it is a new required check and a ruleset change.
+  definition. CI runs `make e2e` since feature 014.
 
-### 007 PutObject
+</details>
+
+<details>
+<summary><strong>007 PutObject</strong></summary>
 
 - **Every header check before the first body read.** Bucket gate, aws-chunked, length, `Content-MD5` format and
   metadata size are checked, and the engine validates key length and object size, before the body is touched. A
@@ -376,7 +485,10 @@ Trade-offs made so far, newest feature last.
 - **Flat memory proven at 2 GiB on the real binary.** An e2e test streams a generated 2 GiB body and checks the
   server's peak RSS (`VmHWM`) stays below 64 MiB, on top of the engine's 64 MiB allocation test.
 
-### 008 aws-chunked decoding
+</details>
+
+<details>
+<summary><strong>008 aws-chunked decoding</strong></summary>
 
 - **The CLI frames uploads only over HTTPS.** Captures of aws CLI 2.31.11 show plain bodies with an
   `x-amz-checksum-crc64nvme` header over HTTP, and `Transfer-Encoding: chunked` plus `Content-Encoding:
@@ -399,7 +511,10 @@ Trade-offs made so far, newest feature last.
   not say it is gzip. Storing Content-Encoding would come with the other standard headers.
 - **Unsigned hex `X-Amz-Content-SHA256` is not checked.** It is part of SigV4, which stays out of scope.
 
-### 009 GetObject and HeadObject
+</details>
+
+<details>
+<summary><strong>009 GetObject and HeadObject</strong></summary>
 
 - **Reads come from the engine's immutable versions.** `Get` opens the data file under the key lock (005), so a
   download that started keeps its version through overwrites and deletes; tests prove it at the handler level
@@ -420,7 +535,10 @@ Trade-offs made so far, newest feature last.
   errors are not S3 XML and its range rules differ from S3's (feature 010).
 - **Not supported**: `response-*` query overrides, checksum headers (not stored, 008), versions.
 
-### 010 range requests
+</details>
+
+<details>
+<summary><strong>010 range requests</strong></summary>
 
 - **S3's single-range rules, not `http.ServeContent`.** One range (`first-last`, `first-`, `-suffix`) answers 206
   with `Content-Range`; an end past the object is clamped and a suffix longer than the object returns it all. A
@@ -437,7 +555,10 @@ Trade-offs made so far, newest feature last.
 - **The 416 body is the standard error body**, without S3's extra `RangeRequested` and `ActualObjectSize`
   elements; clients read the code and `Content-Range`.
 
-### 011 DeleteObject
+</details>
+
+<details>
+<summary><strong>011 DeleteObject</strong></summary>
 
 - **A thin wrapper over the engine's delete.** The 005 engine removes the record (the commit point) and syncs
   `meta/` before returning, so the 204 means the removal is on disk; an e2e test sends SIGKILL right after the
@@ -452,7 +573,10 @@ Trade-offs made so far, newest feature last.
 - **Open downloads finish.** Unlinking the data file does not affect a reader that opened it; the e2e test now
   overwrites and deletes a key while a download of it is half read.
 
-### 012 ordered index and ListObjectsV2
+</details>
+
+<details>
+<summary><strong>012 ordered index and ListObjectsV2</strong></summary>
 
 - **A sorted slice per bucket, in memory.** Keys are kept in UTF-8 byte order with their size, MD5 and
   last-modified; page starts and group jumps are binary searches, and a listing reads no file (a test checks the
@@ -479,3 +603,311 @@ Trade-offs made so far, newest feature last.
   per-page fields such as `KeyCount`; tests read them with `--no-paginate`.
 - **Not supported**: ListObjects v1 (501), `fetch-owner`, keys with characters XML 1.0 cannot carry unless
   `encoding-type=url` is used.
+
+</details>
+
+<details>
+<summary><strong>013 crash recovery and concurrency</strong></summary>
+
+- **Startup is a recovery pass.** `storage.Open` empties `tmp/`, loads the buckets, lists `data/`, indexes every
+  valid record whose body exists, and removes every body no indexed record names, then reports the counts that
+  `s3d` logs as `recovery`. The write order of 005 means a crash can only leave temp files, bodies without a
+  record (between the body and record renames) and replaced versions not yet removed; never a record without its
+  body. A record whose body is missing anyway (outside interference) is skipped and counted, not deleted.
+- **Cleanup needs no fsync and fails loudly.** Removing a leftover is idempotent, so a crash that undoes it just
+  repeats it next time; a removal that fails stops startup with the path, rather than serving with unknown state.
+- **Proven with a real SIGKILL mid-upload.** The e2e test starts 20 uploads of 4 MiB, lets 10 finish, polls `tmp/`
+  until the other 10 hold temp files (so the kill provably lands mid-body), plants an orphan, kills, restarts and
+  checks: the recovery line (10 temp files, 1 orphan, 10 objects), an empty `tmp/`, exactly the 10 acknowledged
+  keys listed and downloaded byte for byte, the listing equal to a scan of `meta/`, and 10 bodies in `data/`.
+  SIGKILL keeps the page cache, so this proves the on-disk ordering, not power-loss durability; the engine's
+  operation-order tests (005) cover the fsyncs.
+- **Randomized fault injection.** An engine test runs 200 random puts, overwrites and deletes per seed (20 fixed
+  seeds) with a random fault in a third of them; the faults make 18–39 operations fail per seed. Before and after a
+  reopen, the index equals an independent scan of the records, and after the reopen `data/` holds exactly the
+  referenced bodies. The test fails if the faults stop biting.
+- **Contention.** 50 concurrent uploads to one key end with exactly one of the bodies, its ETag, one body file and
+  an empty `tmp/` (e2e).
+- **Not checked at startup**: body checksums (reading every byte would make startup proportional to the data).
+  Bodies are complete by construction: they are renamed into `data/` only after a full, synced write.
+
+</details>
+
+<details>
+<summary><strong>014 end-to-end suite and demo</strong></summary>
+
+- **Three layers in one command.** `make e2e` runs the Go tests of the binary (process behavior the image cannot
+  show: signals, raw protocol, peak memory), then a container suite against the image built from the
+  `Dockerfile` (the shipped artifact), then the demo without pauses so it cannot rot. Each step fails the target.
+- **The suite is isolated.** Every run has its own network, volume and containers named `tiny-s3-e2e-<pid>-*`, no
+  published port, and a trap that removes them on success, failure, Ctrl-C or SIGTERM. A running Compose stack
+  keeps serving during a run (checked). The checks run in a client container (the e2e image) through `docker
+  exec`; an inspector container mounts the volume read-only to look at `tmp/` and `data/`.
+- **The real CLI with its defaults**, except where a check needs otherwise: 2,500 keys are uploaded with `aws s3
+  cp --recursive` for speed (every check uses `aws s3api`), and the crash test's in-flight uploads are throttled.
+- **A crash test that cannot pass by luck.** Ten `put-object` uploads finish and are acknowledged; ten more go
+  through `aws s3 cp` throttled to 4 MB/s (single part, no retries), so they are mid-body for about 8 s. The host
+  kills the server only once all ten fast ones are acknowledged and at least five slow ones hold temp files, then
+  requires the restart's `recovery` line to report removed temp files, every acknowledged key listed, every listed
+  key equal to its source with a matching ETag, and one body per object. Earlier drafts let the kill land with
+  nothing in flight; the test now fails if that happens.
+- **Proven to catch breakage.** With the PutObject ETag deliberately broken (not committed), the suite exits 1
+  with `FAIL object/put-small` and the expected and actual ETags.
+- **`cmp` from the client image's own distribution.** The aws-cli image lacks `cmp`; `e2e/Dockerfile` installs
+  `diffutils-3.8-1.amzn2023.0.2`, an exact version from Amazon Linux 2023's release-locked repositories.
+- **CI**: a `make e2e` job (30-minute timeout) on every push and pull request; `publish` now waits for it.
+  Making it a required check is an admin's ruleset change; the command above includes it.
+- **Shell scripts** use `set -euo pipefail`, stay Bash 3.2 compatible on the host side (macOS), and pass
+  `make shellcheck`.
+
+</details>
+
+<details>
+<summary><strong>015 README and architecture</strong></summary>
+
+- **Eight questions, in the order an evaluator asks them.** What was built and left out, how to run it, how to use
+  it, the design, the failure modes, the tests, the next steps and how AI was used. Operational reference (flags,
+  exit codes, logs, make targets, CI, ruleset) moved into the section it belongs to rather than being dropped.
+- **Trade-off records collapsed, not moved.** The constitution requires them in the README's design section, so
+  they stay there, one collapsed block per feature, unchanged in substance.
+- **Every failure row has a proof that is checked.** The test names in the failure table were checked against the
+  code (each has a `func Test…`), the container-suite checks against `scripts/e2e`, and the rows without a test say
+  why in a note: power loss, disk full, two processes on one volume, bit rot.
+- **The walkthrough was run as written from a fresh clone**, with the aws CLI on the host, and its expected output
+  is what it printed. It works in a temporary directory and ends by removing it and the Compose volume.
+- **Attribution limited to what the repository records.** The AI section names the author's decisions (the
+  constitution, the feature descriptions and acceptance criteria, the process rules, feature 003's clarifications)
+  and what was delegated (clarifications, analysis fixes and design choices of features 005–015, recorded in each
+  feature's artifacts).
+
+</details>
+
+## Failure modes
+
+Each row names the tests that prove the handling (Go tests in `internal/` and `e2e/`, or checks of the container
+suite in `scripts/e2e/`), or says why there is no test.
+
+| Failure | How it is handled | Proof |
+|---------|-------------------|-------|
+| I/O error or crash at any step of a write | The temp file is removed, no new version becomes visible, the previous one stays intact; a failed `meta/` fsync after the commit rename rolls the record back | `TestPutFailsCleanlyAtEveryStep` (fails each operation of a real write in turn), `TestPutHistoryFollowsDurabilityOrder`, `TestPutRollbackFailure`, `TestHeadNeverSeesRolledBackCommit` |
+| Server killed (SIGKILL) during uploads | At restart: temp files removed, only acknowledged objects listed, each byte-identical to its upload | `TestKillDuringUploads`; container suite `crash/kill`, `crash/recovery`, `crash/acknowledged`, `crash/etags`, `crash/bodies` |
+| Crash between a body's rename and its record's commit | The unreferenced body is removed at startup | `TestRecoveryCleansLeftovers`, `TestRecoveryAfterRandomFailures` |
+| Crash right after an acknowledged delete | The object stays deleted after restart | `TestDeleteSurvivesKill` |
+| Delete that fails halfway | Record removal fails: 500, object still readable. `meta/` fsync fails after the removal: 500, body kept, so a record that reappears after a crash points at a complete body | `TestDeleteObjectStorageFailures`, `TestDeleteFailures` |
+| Client disconnects mid-upload, or sends fewer bytes than declared | `IncompleteBody`, nothing stored | `TestPutObjectEarlyDisconnect`, `TestPutUnexpectedEOFIsIncompleteBody`, `TestPutObjectRejectsCLI` |
+| Corrupted upload (wrong Content-MD5 or client checksum) | `BadDigest` before the commit, nothing stored | `TestPutRejectsBadInputWithoutTrace`, `TestPutObjectChecksumMismatch`, `TestFramedUploadsRaw` |
+| Malformed or truncated aws-chunked stream, huge chunk lines | `InvalidRequest` or `IncompleteBody`; lines limited to 4 KiB, so memory stays bounded | `TestPutObjectMalformedStreams`, `TestMalformed`, `TestTruncated`, `TestDecodeSingleHugeChunkBoundedMemory` |
+| Very large upload or download | 32 KiB buffers; 2 GiB with peak RSS below 64 MiB | `TestPutObjectLargeFlatMemory`, `TestPutMemoryIsBounded` |
+| Concurrent writes to one key | One complete winner, no leftover body | `TestConcurrentPutsHaveOneWinner`, `TestConcurrentPutsAndDeletes`, `TestConcurrentPutsOneKey` |
+| Overwrite or delete while a download is running | The download finishes with the version it opened | `TestReaderSurvivesOverwrite`, `TestReaderSurvivesDelete`, `TestGetSurvivesOverwriteAndDelete`, `TestGetSurvivesOverwrite` |
+| Read error after the response has started | The connection is aborted, never a short 200 | `TestGetObjectReadFailureAborts`, `TestRangeReadFailureAborts` |
+| Listing while others write | Every key that exists throughout is listed exactly once | `TestListObjectsV2ConcurrentPaging`, `TestListPagingUnderWritesCLI` |
+| Index drifting from the records after failed writes | The index follows the record files at every step | `TestIndexFollowsFailedWrites`, `TestIndexFollowsFailedDeletes`, `TestRecoveryAfterRandomFailures` |
+| Corrupt or misplaced object record | Left out of the listing; reads answer 500; a new write or a delete repairs the key | `TestCorruptRecords`, `TestOpenSkipsBadRecords`, `TestPutOverwritesCorruptRecord`, `TestDeleteCorruptRecord` |
+| Record whose body has disappeared | Skipped and counted at startup, kept on disk | `TestRecoveryCleansLeftovers` |
+| Corrupt bucket record | Startup stops with the file's path | `TestOpenRejectsBadBucketRecords` |
+| Failure while creating a bucket, or concurrent creates | Rolled back; exactly one create wins | `TestCreateBucketFailsCleanlyAtEveryStep`, `TestCreateBucketRollbackFails`, `TestCreateBucketConcurrent` |
+| Startup cleanup cannot remove a leftover | Startup fails with the path; s3d exits 1 | `TestRecoveryFailuresNamePath`, `TestMainStorageOpenFailure` |
+| Data directory missing or unusable | Created if missing; otherwise exit 1 with the reason | `TestMainCreatesMissingDataDir`, `TestMainDataDirFailures`, `TestDataDirIsAFile` |
+| Shutdown with requests in flight | Drain up to 9 s, then close; always exits within 10 s | `TestDrainWithSecondSignal`, `TestForcedShutdown`, `TestRunDrainsInFlightRequest` |
+| Client that never finishes its headers | Never counted as in flight, so it cannot hold shutdown; the 10 s header timeout bounds it otherwise | `TestStalledHeaderDoesNotHoldShutdown` |
+| Panic in a handler | 500, or an aborted connection if the response had started; logged | `TestPanicBeforeWrite`, `TestPanicAfterWriteAborts` |
+| Short write from the filesystem | Treated as a failure, never as a complete write | `TestPutShortWrite`, `TestFaultyShortWrite` |
+| Keys with `..`, `/` or Unicode | Hashed record names keep every key inside the store | `TestRecordNameIsFixedAndDistinct`, `TestPutHeadGetRoundTrip`, `TestKeysDecodedOnce` |
+| Power loss | Note: not tested with a real power cut. The fsync order of every write is tested operation by operation (`TestPutHistoryFollowsDurabilityOrder`, `TestCreateBucketHistory`), and SIGKILL tests keep the page cache, so they prove the on-disk order, not survival of unsynced data. | — |
+| Disk full | Note: surfaces as a write or fsync error and takes the same path as the injected I/O failures above; there is no ENOSPC-specific test. | — |
+| Two s3d processes on one data directory | Note: unsupported. The locks are in-process and there is no lock file yet (next steps). | — |
+| Bit rot or silent corruption at rest | Note: not detected. There are no checksums at rest and no scrubbing yet (next steps). | — |
+
+## Testing and CI
+
+### Test layers
+
+| Layer | What it proves | Where |
+|-------|----------------|-------|
+| Unit tests with fault injection | Every failure branch of the engine, by failing real filesystem operations one at a time through `fsx.Faulty`, plus a randomized test (20 seeds, 200 operations each, a fault in a third of them) | `internal/**/*_test.go` |
+| Coverage gate | Every package under `internal/` has tests and 100% statement coverage, counted in statements so 2499/2500 fails | `scripts/cover-gate.sh` |
+| Race detector | All tests also pass under `-race` | `make race` |
+| End-to-end tests of the binary | The real `s3d` process: signals and shutdown, raw protocol cases, the aws CLI (including its HTTPS-only upload framing through a local TLS proxy), 2 GiB memory checks, SIGKILL recovery | `e2e/*_test.go` |
+| Container suite | The image built from the `Dockerfile`, driven by the aws CLI with its default settings: every operation, `cmp` comparisons, 2,500-key paging, and a SIGKILL that provably lands mid-upload | `scripts/e2e/run.sh`, `scripts/e2e/checks.sh` |
+| Demo | The narrated walkthrough, run without pauses so it keeps working | `scripts/demo.sh` |
+
+The suite was checked against breakage on purpose: with the PutObject ETag broken, it exits 1 with
+`FAIL object/put-small` and both ETags.
+
+### Make targets
+
+Every target runs in a digest-pinned `golang:1.27.3` container (the e2e targets also in the pinned aws-cli image),
+so the host needs only Docker, make and, for `make e2e`, Bash. Module and build caches live in the `tiny-s3-gomod`
+and `tiny-s3-gobuild` volumes, so repeat runs download nothing.
+
+| Target | What it runs |
+|--------|--------------|
+| `make test` | `go test ./...` |
+| `make race` | `go test -race ./...` |
+| `make vet` | `go vet -tags e2e ./...` |
+| `make cover` | the coverage gate |
+| `make e2e` | the Go e2e tests, the container suite, then the demo without pauses (about 4 minutes locally, 6 in CI) |
+| `make shellcheck` | shellcheck (pinned image) over `scripts/` |
+| `make clean-cache` | removes the cache volumes |
+
+To use other cache locations, set `GOMOD_CACHE` and `GOBUILD_CACHE`: a bare name is a Docker volume, an absolute
+path is a bind mount (`make test GOBUILD_CACHE="$PWD/.tmp/gobuild"`). CI uses this to save the caches between
+runs.
+
+### CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every push to any branch and on every pull request to `main`.
+Each check is named after the command that reproduces it locally, and they run in parallel, so one failure does not
+hide another:
+
+| Check | Reproduce with |
+|-------|----------------|
+| `make vet` | `make vet` |
+| `make test` | `make test` |
+| `make race` | `make race` |
+| `make cover` | `make cover` |
+| `docker build` | `docker build .` |
+| `make e2e` | `make e2e` |
+
+A new push to a branch cancels that branch's run still in progress; runs on `main` are never cancelled, so they
+finish in push order. Go caches and the image layer cache are saved from `main` only and restored by every run.
+Actions are pinned by commit SHA and kept current by Dependabot; the workflow token is read-only except for the
+publish job.
+
+On a push to `main`, once every check passes, a `publish` job pushes the image to `ghcr.io/hermeto/tiny-s3`,
+tagged with the full commit SHA and, if the commit is still the tip of `main`, `latest` (linux/amd64):
+
+```sh
+docker pull ghcr.io/hermeto/tiny-s3:latest
+```
+
+CI runs on linux/amd64; on Apple Silicon, local runs use the arm64 variant of the same pinned images. A failure
+that depends on the architecture may show up only in CI; treat it as a bug, not a flake.
+
+### Protecting main
+
+The checks only block merges once `main` has a ruleset that requires them. This needs repository admin and is
+done once.
+
+1. Settings → Rules → Rulesets → New ruleset → New branch ruleset.
+2. Name it `main`, set Enforcement status to Active, and add the target "Include default branch".
+3. Enable Restrict deletions and Block force pushes.
+4. Enable Require a pull request before merging (0 required approvals works for a single maintainer).
+5. Enable Require status checks to pass, tick Require branches to be up to date before merging, and add
+   `make vet`, `make test`, `make race`, `make cover`, `docker build` and `make e2e` with GitHub Actions as the
+   source. (`make e2e` runs on every push and pull request either way; making it required is this step.)
+   A check appears in the picker once it has run at least once in the last week.
+6. Save.
+
+The same ruleset from the command line (`15368` is the GitHub Actions app ID):
+
+```sh
+gh api --method POST repos/hermeto/tiny-s3/rulesets --input - <<'EOF'
+{
+  "name": "main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": { "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] } },
+  "rules": [
+    { "type": "deletion" },
+    { "type": "non_fast_forward" },
+    { "type": "pull_request", "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": false } },
+    { "type": "required_status_checks", "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          { "context": "make vet", "integration_id": 15368 },
+          { "context": "make test", "integration_id": 15368 },
+          { "context": "make race", "integration_id": 15368 },
+          { "context": "make cover", "integration_id": 15368 },
+          { "context": "docker build", "integration_id": 15368 },
+          { "context": "make e2e", "integration_id": 15368 } ] } }
+  ]
+}
+EOF
+```
+
+Renaming a job in `ci.yml` renames its check: update the ruleset in the same pull request, or every pull request
+waits forever for a check that no longer exists.
+
+The GHCR package is private when first published. To let anyone pull it: on the repository page, open
+Packages → `tiny-s3` → Package settings → Danger Zone → Change visibility → Public.
+
+## What I would do next
+
+### Multipart upload (designed, not implemented)
+
+Large single PUTs up to 5 GiB cover what tiny-s3 needs to show, so multipart upload is designed here and not built,
+as the constitution says. The design keeps the same rule: a write is visible only through one committed record.
+
+- **CreateMultipartUpload** creates `uploads/<uploadId>/` with a small record (bucket, key, content type, user
+  metadata, creation time), written with the usual temp, fsync, rename and directory-fsync order, and returns the
+  random upload ID.
+- **UploadPart** streams the part into `tmp/`, verifies its length and checksums, fsyncs it and renames it to
+  `uploads/<uploadId>/<partNumber>`; the part's ETag is its MD5. Re-uploading a part number replaces it.
+- **CompleteMultipartUpload** checks the client's list (ascending part numbers, matching ETags, at least 5 MiB for
+  every part but the last), then commits one object record that lists the part files in order instead of copying
+  them. That rename stays the commit point: before it, the object does not exist; after it, it is complete. The
+  ETag is the MD5 of the concatenated part MD5s followed by `-N`, as in S3. Unlisted parts are removed afterwards,
+  best effort.
+- **GetObject and ranges** stream across the listed parts, mapping offsets to parts with a prefix sum of their
+  sizes.
+- **AbortMultipartUpload** removes the upload directory. **ListParts** and **ListMultipartUploads** read the upload
+  directories.
+- **Recovery** keeps in-progress uploads (they are not objects), removes part files that neither a live upload nor
+  an object record names, and expires uploads older than a configured age.
+
+### Accepted technical debt
+
+- **No Prometheus metrics.** The constitution records this as accepted debt: adding them is a scope change, not a
+  fix. The first ones would be request counts and latency by operation and status, bytes in and out, fsync
+  latency, and the recovery counts that are only logged today.
+
+### Other next steps
+
+- A lock file (`flock` on the data directory) so a second s3d on the same volume refuses to start.
+- Checksums at rest (stored with the record) and a background scrubber, to detect bit rot; returning stored
+  checksums on GetObject.
+- A B-tree index, and an index snapshot so startup does not read every record when there are millions.
+- Sendfile for downloads, by letting the handler's response writer forward `io.ReaderFrom`.
+- SigV4 verification and TLS, for use beyond local development.
+- DeleteBucket and CopyObject; versioning after that.
+- Power-loss tests with a fault-injecting block device (dm-flakey or LazyFS), beyond SIGKILL.
+- Making `make e2e` a required check (a ruleset change, command above).
+
+## How AI was used
+
+This project was built with [Spec Kit](https://github.com/github/spec-kit) and
+[Claude Code](https://claude.com/claude-code). Every feature followed the same Spec Kit flow, one branch and one pull
+request per feature: `specify` (the spec), `clarify` (questions that change the design), `plan` (research,
+contracts, data model, quickstart), `tasks`, `analyze` (cross-artifact consistency), `implement` (test first) and
+`converge` (re-checking the code against the spec, adding tasks until nothing is missing). The artifacts of each
+feature are in `specs/NNN-*/`, so every decision can be traced to the question that produced it.
+
+### Decisions I made myself
+
+- **The constitution** (`.specify/memory/constitution.md`): durability before acknowledgement, streaming with
+  bounded memory, my own engine on the standard library, test-first with 100% coverage, real-client compatibility,
+  the scope, and the workflow.
+- **What to build**: the description and acceptance criteria of every feature (the `Input` line of each
+  `spec.md`), including the order of features and what was left out.
+- **How the agent works**: run the Spec Kit steps in order; write the test first and watch it fail; keep 100%
+  coverage; run `make vet test race cover e2e` and the feature's quickstart against Docker Compose before any pull
+  request; split Conventional Commits by logical step; sign every commit; keep pull request descriptions minimal;
+  follow CI to the end.
+- **The answers to feature 003's clarification questions**, which I gave interactively.
+- **Reviewing and merging** every pull request.
+
+### What I delegated
+
+For features 005 to 015, I authorized Claude Code to answer the clarification questions, apply the analysis
+findings and make the design choices on its own, always taking the recommended option and recording it. Each of
+those specs says so in its Clarifications section (52 questions in all), and each `tasks.md` lists the analysis
+findings and fixes and the notes from implementation. Examples of choices made this way: driving the aws CLI
+through a local TLS proxy to reach its HTTPS-only upload framing, continuation tokens that encode a position
+rather than server state, and a crash test that throttles uploads so the kill provably lands mid-upload.
