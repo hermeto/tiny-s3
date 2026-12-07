@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -103,8 +104,10 @@ func TestPutObjectRejectsCLI(t *testing.T) {
 	p.stop(t)
 }
 
-// patternReader yields n bytes of a fixed pattern without holding them.
-type patternReader struct{ n int64 }
+// patternReader yields n bytes of a fixed pattern without holding them. Each
+// byte depends only on its position, so any part of the stream can be
+// regenerated whatever the read sizes.
+type patternReader struct{ n, off int64 }
 
 func (r *patternReader) Read(b []byte) (int, error) {
 	if r.n == 0 {
@@ -114,9 +117,10 @@ func (r *patternReader) Read(b []byte) (int, error) {
 		b = b[:r.n]
 	}
 	for i := range b {
-		b[i] = byte(i % 251)
+		b[i] = byte((r.off + int64(i)) % 251)
 	}
 	r.n -= int64(len(b))
+	r.off += int64(len(b))
 	return len(b), nil
 }
 
@@ -162,7 +166,75 @@ func TestPutObjectLargeFlatMemory(t *testing.T) {
 		t.Fatalf("got %d, ETag %q, want 200 %s", resp.StatusCode, resp.Header.Get("ETag"), want)
 	}
 	if rss := peakRSS(t, p.cmd.Process.Pid); rss >= 64<<20 {
-		t.Fatalf("peak RSS %d MiB, want below 64 MiB", rss>>20)
+		t.Fatalf("peak RSS after upload %d MiB, want below 64 MiB", rss>>20)
 	}
+
+	// Download it back (feature 009) and check the bytes and the memory.
+	get, err := http.Get("http://" + p.addr + "/demo/big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := md5.New()
+	n, err := io.Copy(h2, get.Body)
+	_ = get.Body.Close()
+	if err != nil || n != size || !bytes.Equal(h2.Sum(nil), h.Sum(nil)) {
+		t.Fatalf("download: %d bytes, %v; MD5 match %v", n, err, bytes.Equal(h2.Sum(nil), h.Sum(nil)))
+	}
+	if rss := peakRSS(t, p.cmd.Process.Pid); rss >= 64<<20 {
+		t.Fatalf("peak RSS after download %d MiB, want below 64 MiB", rss>>20)
+	}
+
+	// Its second half as a range (feature 010).
+	half := &patternReader{n: size}
+	if _, err := io.CopyN(io.Discard, half, size/2); err != nil {
+		t.Fatal(err)
+	}
+	wantHalf := md5.New()
+	if _, err := io.Copy(wantHalf, half); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = http.NewRequest(http.MethodGet, "http://"+p.addr+"/demo/big", nil)
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", size/2))
+	ranged, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotHalf := md5.New()
+	n, err = io.Copy(gotHalf, ranged.Body)
+	_ = ranged.Body.Close()
+	if err != nil || ranged.StatusCode != http.StatusPartialContent || n != size/2 || !bytes.Equal(gotHalf.Sum(nil), wantHalf.Sum(nil)) {
+		t.Fatalf("range: status %d, %d bytes, %v", ranged.StatusCode, n, err)
+	}
+	if rss := peakRSS(t, p.cmd.Process.Pid); rss >= 64<<20 {
+		t.Fatalf("peak RSS after the range %d MiB, want below 64 MiB", rss>>20)
+	}
+	p.stop(t)
+}
+
+// TestGetSurvivesOverwrite overwrites and then deletes a key over HTTP while
+// a download of it is half read; the download still returns the original
+// bytes.
+func TestGetSurvivesOverwrite(t *testing.T) {
+	p := startProc(t)
+	mustSucceed(t, p.addr, "create-bucket", "--bucket", "demo")
+	original := randomBytes(t, 8<<20)
+	putETag(t, p.addr, "--bucket", "demo", "--key", "k", "--body", writeFile(t, original))
+
+	resp, err := http.Get("http://" + p.addr + "/demo/k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	first := make([]byte, 1<<20)
+	if _, err := io.ReadFull(resp.Body, first); err != nil {
+		t.Fatal(err)
+	}
+	putETag(t, p.addr, "--bucket", "demo", "--key", "k", "--body", writeFile(t, []byte("new content")))
+	mustSucceed(t, p.addr, "delete-object", "--bucket", "demo", "--key", "k") // feature 011
+	rest, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(append(first, rest...), original) {
+		t.Fatalf("download during overwrite and delete: %d bytes, %v; want the original", len(first)+len(rest), err)
+	}
+	mustFail(t, p.addr, "(404)", "head-object", "--bucket", "demo", "--key", "k")
 	p.stop(t)
 }

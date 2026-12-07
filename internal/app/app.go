@@ -34,13 +34,18 @@ func Main(ctx context.Context, args []string, stdout, stderr io.Writer, fsys fsx
 	return run(ctx, cfg, stdout, stderr, fsys, func(log *slog.Logger, store *storage.Store) http.Handler {
 		ops := s3api.BucketOps(store, log)
 		ops.PutObject = s3api.PutObjectOp(store, log)
+		ops.GetObject = s3api.GetObjectOp(store, log)
+		ops.HeadObject = s3api.HeadObjectOp(store, log)
+		ops.DeleteObject = s3api.DeleteObjectOp(store, log)
+		ops.ListObjectsV2 = s3api.ListObjectsV2Op(store, log)
 		return s3api.NewHandler(ops, log)
 	})
 }
 
-// run builds the logger, opens the store, then builds the handler from
-// newHandler, so the handler can log as JSON on the same stream. The store is
-// open, with every bucket loaded, before the port is.
+// run builds the logger, opens the store (which recovers it from any crash),
+// logs what recovery did, then builds the handler from newHandler, so the
+// handler can log as JSON on the same stream. The store is open, with every
+// bucket and object indexed, before the port is.
 func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer, fsys fsx.FS, newHandler func(*slog.Logger, *storage.Store) http.Handler) int {
 	log := slog.New(slog.NewJSONHandler(stdout, nil))
 
@@ -54,6 +59,13 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer, fsys 
 		fmt.Fprintf(stderr, "s3d: %v\n", err)
 		return 1
 	}
+	rec := store.Recovery()
+	log.Info("recovery",
+		"tmp_removed", rec.TmpRemoved,
+		"orphans_removed", rec.OrphansRemoved,
+		"objects_indexed", rec.ObjectsIndexed,
+		"records_skipped", rec.RecordsSkipped,
+		"buckets", rec.Buckets)
 
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
