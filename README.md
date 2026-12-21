@@ -737,7 +737,7 @@ The suite was checked against breakage on purpose: with the PutObject ETag broke
 
 ### Make targets
 
-Every target runs in a digest-pinned `golang:1.27.3` container (the e2e targets also in the pinned aws-cli image),
+Every target runs in a digest-pinned `golang:1.27.5` container (the e2e targets also in the pinned aws-cli image),
 so the host needs only Docker, make and, for `make e2e`, Bash. Module and build caches live in the `tiny-s3-gomod`
 and `tiny-s3-gobuild` volumes, so repeat runs download nothing.
 
